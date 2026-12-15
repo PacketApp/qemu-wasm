@@ -21,6 +21,7 @@
 #include "qemu/mmap-alloc.h"
 #include "qemu/host-utils.h"
 #include "qemu/cutils.h"
+#include "qemu/memalign.h"
 #include "qemu/error-report.h"
 
 #define HUGETLBFS_MAGIC       0x958458f6
@@ -252,6 +253,14 @@ void *qemu_ram_mmap(int fd,
 {
 #if defined(EMSCRIPTEN)
     void *ptr;
+    if (fd < 0) {
+        /*
+         * Emscripten's anonymous mmap memsets the whole block, which commits
+         * every guest RAM page up front. Untouched wasm memory past the heap
+         * top is already zero, so take it from the allocator directly.
+         */
+        return qemu_memalign(align, size);
+    }
     ptr = mmap_activate(0, size + align, fd, qemu_map_flags, map_offset);
     return (void *)QEMU_ALIGN_UP((uintptr_t)ptr, align);
 #else
