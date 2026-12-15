@@ -106,6 +106,19 @@ struct instance_info {
 
 #define MAX_INSTANCE_ALIVE 15000
 #define INSTANCE_RUNNING_LEN MAX_INSTANCE_ALIVE
+
+int wasm32_max_instances = MAX_INSTANCE_ALIVE;
+int wasm32_instantiate_num = INSTANTIATE_NUM;
+
+EMSCRIPTEN_KEEPALIVE void wasm32_set_limits(int max_instances, int instantiate_num)
+{
+    if (max_instances > 0) {
+        wasm32_max_instances = MIN(max_instances, MAX_INSTANCE_ALIVE);
+    }
+    if (instantiate_num > 0) {
+        wasm32_instantiate_num = instantiate_num;
+    }
+}
 __thread struct instance_info instance_running[INSTANCE_RUNNING_LEN];
 __thread int instance_running_begin = 0;
 __thread int instance_running_end = 0;
@@ -116,7 +129,7 @@ __thread static int to_remove_instance_idx = 0;
 
 static bool can_add_instance()
 {
-    return qatomic_read(&instance_alive_global) < MAX_INSTANCE_ALIVE;
+    return qatomic_read(&instance_alive_global) < wasm32_max_instances;
 }
 
 static void inc_instance_local()
@@ -185,7 +198,7 @@ static int get_instance_running_local(void *tb_ptr)
     if (elm->tb != tb_ptr) {
         *(uint32_t*)tb_export_ptr = 0;
         int tb_counter_ptr = (uint32_t)tb_ptr + counter_vec_off;
-        *(uint32_t*)tb_counter_ptr = INSTANTIATE_NUM; // will be instanciated immediately
+        *(uint32_t*)tb_counter_ptr = wasm32_instantiate_num; // will be instanciated immediately
         return 0;
     }
     return elm->fidx;
@@ -1225,7 +1238,7 @@ static inline uintptr_t tcg_qemu_tb_exec_tci(CPUArchState *env)
                 tb_ptr = *(uint32_t **)ptr;
                 ctx.tb_ptr = tb_ptr;
                 int tb_counter_ptr = (uint32_t)tb_ptr + counter_vec_off;
-                if ((*(int32_t*)tb_counter_ptr >= 0) && (*(int32_t*)tb_counter_ptr < INSTANTIATE_NUM)) {
+                if ((*(int32_t*)tb_counter_ptr >= 0) && (*(int32_t*)tb_counter_ptr < wasm32_instantiate_num)) {
                     *(int32_t*)tb_counter_ptr += 1;
                 } else {
                     // enter to wasm TB
@@ -1246,7 +1259,7 @@ static inline uintptr_t tcg_qemu_tb_exec_tci(CPUArchState *env)
 
             ctx.tb_ptr = tb_ptr;
             int tb_counter_ptr = (uint32_t)tb_ptr + counter_vec_off;
-            if ((*(int32_t*)tb_counter_ptr >= 0) && (*(int32_t*)tb_counter_ptr < INSTANTIATE_NUM)) {
+            if ((*(int32_t*)tb_counter_ptr >= 0) && (*(int32_t*)tb_counter_ptr < wasm32_instantiate_num)) {
                 *(int32_t*)tb_counter_ptr += 1;
             } else {
                 // enter to wasm TB
@@ -1330,7 +1343,7 @@ uintptr_t QEMU_DISABLE_CFI tcg_qemu_tb_exec(CPUArchState *env,
         int fidx = get_instance_running_local(ctx.tb_ptr);
         if (fidx > 0) {
             res = ((wasm_func_ptr)(fidx))(&ctx);
-        } else if (*(int32_t*)tb_counter_ptr < INSTANTIATE_NUM) {
+        } else if (*(int32_t*)tb_counter_ptr < wasm32_instantiate_num) {
             *(int32_t*)tb_counter_ptr += 1;
             res = tcg_qemu_tb_exec_tci(env);
         } else if (!can_add_instance()) {
