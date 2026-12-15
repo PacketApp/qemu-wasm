@@ -1195,6 +1195,10 @@ static void virt_flash_fdt(VirtMachineState *vms,
     MachineState *ms = MACHINE(vms);
     char *nodename;
 
+    if (!vms->flash[0]) {
+        return;
+    }
+
     if (sysmem == secure_sysmem) {
         /* Report both flash devices as a single node in the DT */
         nodename = g_strdup_printf("/flash@%" PRIx64, flashbase);
@@ -1237,6 +1241,14 @@ static bool virt_firmware_init(VirtMachineState *vms,
     int i;
     const char *bios_name;
     BlockBackend *pflash_blk0;
+
+    if (!vms->flash[0]) {
+        if (MACHINE(vms)->firmware || drive_get(IF_PFLASH, 0, 0)) {
+            error_report("flash devices are not available in this build");
+            exit(1);
+        }
+        return false;
+    }
 
     /* Map legacy -drive if=pflash to machine properties */
     for (i = 0; i < ARRAY_SIZE(vms->flash); i++) {
@@ -3154,7 +3166,10 @@ static void virt_instance_init(Object *obj)
 
     vms->irqmap = a15irqmap;
 
+#ifndef HOST_WASM32
+    /* Two 64 MiB UEFI flash banks are unused with -kernel and too costly per VM in the browser. */
     virt_flash_create(vms);
+#endif
 
     vms->oem_id = g_strndup(ACPI_BUILD_APPNAME6, 6);
     vms->oem_table_id = g_strndup(ACPI_BUILD_APPNAME8, 8);
