@@ -1127,6 +1127,9 @@ static int (* const net_client_init_fun[NET_CLIENT_DRIVER__MAX])(
         [NET_CLIENT_DRIVER_VMNET_SHARED] = net_init_vmnet_shared,
         [NET_CLIENT_DRIVER_VMNET_BRIDGED] = net_init_vmnet_bridged,
 #endif /* CONFIG_VMNET */
+#ifdef HOST_WASM32
+        [NET_CLIENT_DRIVER_WASMRING] = net_init_wasmring,
+#endif
 };
 
 
@@ -1226,6 +1229,9 @@ void show_netdevs(void)
         "vmnet-host",
         "vmnet-shared",
         "vmnet-bridged",
+#endif
+#ifdef HOST_WASM32
+        "wasmring",
 #endif
     };
 

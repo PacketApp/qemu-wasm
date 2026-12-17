@@ -85,4 +85,9 @@ int net_init_vmnet_bridged(const Netdev *netdev, const char *name,
                           NetClientState *peer, Error **errp);
 #endif /* CONFIG_VMNET */
 
+#ifdef HOST_WASM32
+int net_init_wasmring(const Netdev *netdev, const char *name,
+                      NetClientState *peer, Error **errp);
+#endif
+
 #endif /* QEMU_NET_CLIENTS_H */

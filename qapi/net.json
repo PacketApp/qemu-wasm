@@ -685,6 +685,20 @@
     '*remote': 'SocketAddress' } }
 
 ##
+# @NetdevWasmRingOptions:
+#
+# Shared-memory ring network backend for QEMU Wasm: NIC @nic of the VmShm
+# region shared with the host page (include/packet_vmshm.h).
+#
+# @nic: NIC index, 0 to 3; the netdevs of a VM must use 0 to N-1, each once.
+#
+# Since: 8.2
+##
+{ 'struct': 'NetdevWasmRingOptions',
+  'data': { 'nic': 'uint32' },
+  'if': 'HOST_WASM32' }
+
+##
 # @NetClientDriver:
 #
 # Available netdev drivers.
@@ -697,6 +711,7 @@
 # @stream: since 7.2
 # @dgram: since 7.2
 # @af-xdp: since 8.2
+# @wasmring: since 8.2
 #
 # Since: 2.7
 ##
@@ -707,7 +722,8 @@
             { 'name': 'af-xdp', 'if': 'CONFIG_AF_XDP' },
             { 'name': 'vmnet-host', 'if': 'CONFIG_VMNET' },
             { 'name': 'vmnet-shared', 'if': 'CONFIG_VMNET' },
-            { 'name': 'vmnet-bridged', 'if': 'CONFIG_VMNET' }] }
+            { 'name': 'vmnet-bridged', 'if': 'CONFIG_VMNET' },
+            { 'name': 'wasmring', 'if': 'HOST_WASM32' }] }
 
 ##
 # @Netdev:
@@ -744,7 +760,9 @@
     'vmnet-shared': { 'type': 'NetdevVmnetSharedOptions',
                       'if': 'CONFIG_VMNET' },
     'vmnet-bridged': { 'type': 'NetdevVmnetBridgedOptions',
-                       'if': 'CONFIG_VMNET' } } }
+                       'if': 'CONFIG_VMNET' },
+    'wasmring': { 'type': 'NetdevWasmRingOptions',
+                  'if': 'HOST_WASM32' } } }
 
 ##
 # @RxState:

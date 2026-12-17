@@ -27,6 +27,10 @@ system_ss.add(files(
   'vl.c',
 ), sdl, libpmem, libdaxctl)
 
+if host_arch == 'wasm32'
+  system_ss.add(files('wasm-vmshm.c'))
+endif
+
 if have_tpm
   system_ss.add(files('tpm.c'))
 endif
