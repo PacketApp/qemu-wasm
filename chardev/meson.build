@@ -34,6 +34,10 @@ system_ss.add(files(
     'wctablet.c',
     'testdev.c'))
 
+if host_arch == 'wasm32'
+  system_ss.add(files('char-wasmring.c'))
+endif
+
 chardev_modules = {}
 
 if brlapi.found()
