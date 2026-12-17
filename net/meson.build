@@ -67,4 +67,8 @@ vmnet_files = files(
   'vmnet-shared.c'
 )
 system_ss.add(when: vmnet, if_true: vmnet_files)
+
+if host_arch == 'wasm32'
+  system_ss.add(files('wasmring.c'))
+endif
 subdir('can')
