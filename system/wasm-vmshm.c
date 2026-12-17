@@ -1,13 +1,15 @@
 /*
  * VmShm region of a wasm build: allocation, hand-over to the host page, the
- * wasmring-rx thread and the delivery of frames to the NICs.
+ * wasmring-rx thread and the delivery of frames to the NICs and of serial
+ * input to the serial port.
  *
  * The region is shared between this instance and the page that runs it, and
  * is described by include/packet_vmshm.h. QEMU allocates it once, when every
  * backend exists and before the guest runs, and passes it to the page's main
  * thread with Module.onVmShm(HEAPU8.buffer, offset). Host frames arrive in
  * nic[i].rx rings and are delivered by a dedicated thread; guest frames are
- * written to nic[i].tx rings.
+ * written to nic[i].tx rings. The serial port works the same way through
+ * serial.in and serial.out.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  * Copyright (c) 2026 Packet contributors
@@ -21,8 +23,10 @@
 #include "qemu/notify.h"
 #include "qemu/rcu.h"
 #include "qemu/thread.h"
+#include "chardev/char.h"
 #include "hw/qdev-core.h"
 #include "net/net.h"
+#include "sysemu/reset.h"
 #include "sysemu/sysemu.h"
 #include "sysemu/wasm-vmshm.h"
 #include "packet_vmshm.h"
@@ -48,6 +52,21 @@ typedef struct WasmVmShm {
     bool notifier_added;
     Notifier ready_notifier;
     QemuThread rx_thread;
+    packet_vmshm_ring serial_in;
+    packet_vmshm_ring serial_out;
+    /* The two below are read and written only with the BQL held. */
+    Chardev *serial;
+    bool serial_blocked;
+    /*
+     * The serial.in record being delivered, owned by the RX thread: peeked,
+     * copied to serial_buf (not on its small stack) and consumed once every
+     * byte is delivered.
+     */
+    packet_vmshm_record serial_record;
+    uint8_t serial_buf[PACKET_VMSHM_SERIAL_IN_MAX_PAYLOAD];
+    uint32_t serial_len;
+    uint32_t serial_pos;
+    bool serial_have;
 } WasmVmShm;
 
 static WasmVmShm vmshm;
@@ -126,6 +145,64 @@ static bool wasm_vmshm_deliver_nic(uint32_t i)
     return progress;
 }
 
+/*
+ * Delivers up to WASM_VMSHM_BATCH records of serial.in to the serial port.
+ * A record leaves the ring only when every byte of it is delivered.
+ * Returns true if a byte was delivered or a record consumed. Called with the
+ * BQL held.
+ */
+static bool wasm_vmshm_deliver_serial(void)
+{
+    bool progress = false;
+    int n;
+
+    for (n = 0; n < WASM_VMSHM_BATCH; n++) {
+        if (!vmshm.serial_have) {
+            packet_vmshm_status status =
+                packet_vmshm_ring_peek(&vmshm.serial_in, &vmshm.serial_record);
+
+            if (status == PACKET_VMSHM_EMPTY) {
+                break;
+            }
+            if (status != PACKET_VMSHM_OK) {
+                error_report("wasmring: serial.in is corrupt");
+                abort();
+            }
+            /* The page can write to the ring while the frontend reads. */
+            vmshm.serial_len = vmshm.serial_record.length;
+            memcpy(vmshm.serial_buf, vmshm.serial_record.payload,
+                   vmshm.serial_len);
+            vmshm.serial_pos = 0;
+            vmshm.serial_have = true;
+        }
+        if (!vmshm.serial) {
+            vmshm.serial_pos = vmshm.serial_len;
+        }
+        while (vmshm.serial_pos < vmshm.serial_len) {
+            int can = qemu_chr_be_can_write(vmshm.serial);
+            uint32_t count;
+
+            if (can <= 0) {
+                break;
+            }
+            count = MIN((uint32_t)can, vmshm.serial_len - vmshm.serial_pos);
+            qemu_chr_be_write(vmshm.serial,
+                              vmshm.serial_buf + vmshm.serial_pos, count);
+            vmshm.serial_pos += count;
+            progress = true;
+        }
+        if (vmshm.serial_pos < vmshm.serial_len) {
+            vmshm.serial_blocked = true;
+            break;
+        }
+        packet_vmshm_ring_consume(&vmshm.serial_in, &vmshm.serial_record);
+        vmshm.serial_have = false;
+        vmshm.serial_blocked = false;
+        progress = true;
+    }
+    return progress;
+}
+
 static void *wasm_vmshm_rx_thread(void *opaque)
 {
     uint32_t *guest_doorbell =
@@ -139,6 +216,7 @@ static void *wasm_vmshm_rx_thread(void *opaque)
         uint32_t i;
 
         qemu_mutex_lock_iothread();
+        progress |= wasm_vmshm_deliver_serial();
         for (i = 0; i < vmshm.nic_count; i++) {
             progress |= wasm_vmshm_deliver_nic(i);
         }
@@ -162,6 +240,11 @@ static void wasm_vmshm_machine_ready(Notifier *notifier, void *data)
         }
     }
     if (n == 0) {
+        if (vmshm.serial) {
+            error_report("wasmring: the wasmring chardev needs a wasmring "
+                         "netdev with nic=0");
+            exit(1);
+        }
         /* The only wasmring netdev was deleted before the machine was ready. */
         return;
     }
@@ -186,6 +269,12 @@ static void wasm_vmshm_machine_ready(Notifier *notifier, void *data)
                                  &vmshm.tx[i]) != PACKET_VMSHM_OK) {
             abort();
         }
+    }
+    if (packet_vmshm_ring_at(vmshm.base, n, PACKET_VMSHM_RING_SERIAL_IN,
+                             &vmshm.serial_in) != PACKET_VMSHM_OK ||
+        packet_vmshm_ring_at(vmshm.base, n, PACKET_VMSHM_RING_SERIAL_OUT,
+                             &vmshm.serial_out) != PACKET_VMSHM_OK) {
+        abort();
     }
 
     /* Returns after the page has attached to the region. */
@@ -216,6 +305,15 @@ static void wasm_vmshm_machine_ready(Notifier *notifier, void *data)
                        NULL, QEMU_THREAD_DETACHED);
 }
 
+static void wasm_vmshm_add_notifier(void)
+{
+    if (!vmshm.notifier_added) {
+        vmshm.notifier_added = true;
+        vmshm.ready_notifier.notify = wasm_vmshm_machine_ready;
+        qemu_add_machine_init_done_notifier(&vmshm.ready_notifier);
+    }
+}
+
 bool wasm_vmshm_add_nic(uint32_t nic, NetClientState *nc, Error **errp)
 {
     if (phase_check(PHASE_MACHINE_READY)) {
@@ -233,11 +331,7 @@ bool wasm_vmshm_add_nic(uint32_t nic, NetClientState *nc, Error **errp)
         return false;
     }
     vmshm.nics[nic] = nc;
-    if (!vmshm.notifier_added) {
-        vmshm.notifier_added = true;
-        vmshm.ready_notifier.notify = wasm_vmshm_machine_ready;
-        qemu_add_machine_init_done_notifier(&vmshm.ready_notifier);
-    }
+    wasm_vmshm_add_notifier();
     return true;
 }
 
@@ -263,5 +357,72 @@ void wasm_vmshm_nic_transmit(uint32_t nic, const uint8_t *buf, size_t size)
         __atomic_add_fetch(&wasm_vmshm_control()->frames_tx, 1,
                            __ATOMIC_RELAXED);
         wasm_vmshm_ring_doorbell(PACKET_VMSHM_DOORBELL_HOST);
+    }
+}
+
+/*
+ * pl011_reset empties the FIFO without a read, so a blocked serial record
+ * would wait until the host writes again. The kick is safe even though this
+ * handler runs before pl011_reset: the main thread holds the BQL for the whole
+ * qemu_system_reset, so the RX thread sees the emptied FIFO when it runs.
+ */
+static void wasm_vmshm_serial_reset(void *opaque)
+{
+    wasm_vmshm_serial_kick();
+}
+
+bool wasm_vmshm_add_serial(Chardev *chr, Error **errp)
+{
+    if (phase_check(PHASE_MACHINE_READY)) {
+        error_setg(errp, "wasmring chardevs can only be added on the command "
+                   "line");
+        return false;
+    }
+    if (vmshm.serial) {
+        error_setg(errp, "only one wasmring chardev is allowed");
+        return false;
+    }
+    vmshm.serial = chr;
+    wasm_vmshm_add_notifier();
+    qemu_register_reset(wasm_vmshm_serial_reset, NULL);
+    return true;
+}
+
+void wasm_vmshm_del_serial(void)
+{
+    vmshm.serial = NULL;
+    vmshm.serial_blocked = false;
+}
+
+void wasm_vmshm_serial_write(const uint8_t *buf, size_t len)
+{
+    bool written = false;
+
+    if (!vmshm.base) {
+        return;
+    }
+    while (len > 0) {
+        size_t count = MIN(len, PACKET_VMSHM_SERIAL_OUT_MAX_PAYLOAD);
+        packet_vmshm_status status =
+            packet_vmshm_ring_write_or_drop(&vmshm.serial_out, buf, count);
+
+        if (status == PACKET_VMSHM_CORRUPT) {
+            error_report("wasmring: serial.out is corrupt");
+            abort();
+        }
+        written |= status == PACKET_VMSHM_OK;
+        buf += count;
+        len -= count;
+    }
+    if (written) {
+        wasm_vmshm_ring_doorbell(PACKET_VMSHM_DOORBELL_HOST);
+    }
+}
+
+void wasm_vmshm_serial_kick(void)
+{
+    if (vmshm.base && vmshm.serial_blocked) {
+        vmshm.serial_blocked = false;
+        wasm_vmshm_ring_doorbell(PACKET_VMSHM_DOORBELL_GUEST);
     }
 }
