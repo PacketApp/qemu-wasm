@@ -38,6 +38,12 @@
 #define WASM_VMSHM_BATCH 64
 /* The smallest frame a NIC model can read: an Ethernet header. */
 #define WASM_VMSHM_MIN_FRAME 14
+/*
+ * How long the RX thread waits for the doorbell while a serial record is
+ * blocked. pl011 can make room in its FIFO without a read, and nothing then
+ * rings the doorbell.
+ */
+#define WASM_VMSHM_SERIAL_RETRY_MS 20
 
 typedef struct WasmVmShm {
     void *base;
@@ -213,6 +219,7 @@ static void *wasm_vmshm_rx_thread(void *opaque)
         uint32_t seen = packet_vmshm_doorbell_load(vmshm.base,
                                                    PACKET_VMSHM_DOORBELL_GUEST);
         bool progress = false;
+        bool blocked;
         uint32_t i;
 
         qemu_mutex_lock_iothread();
@@ -220,9 +227,12 @@ static void *wasm_vmshm_rx_thread(void *opaque)
         for (i = 0; i < vmshm.nic_count; i++) {
             progress |= wasm_vmshm_deliver_nic(i);
         }
+        blocked = vmshm.serial_blocked;
         qemu_mutex_unlock_iothread();
         if (!progress) {
-            emscripten_futex_wait(guest_doorbell, seen, INFINITY);
+            emscripten_futex_wait(guest_doorbell, seen,
+                                  blocked ? WASM_VMSHM_SERIAL_RETRY_MS
+                                          : INFINITY);
         }
     }
     return NULL;

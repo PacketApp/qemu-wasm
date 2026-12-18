@@ -15,6 +15,10 @@
 #include "qemu/event_notifier.h"
 #include "qemu/main-loop.h"
 
+#ifdef EMSCRIPTEN
+#include "qemu/timer.h"
+#endif
+
 #ifdef CONFIG_EVENTFD
 #include <sys/eventfd.h>
 #endif
@@ -113,6 +117,15 @@ int event_notifier_set(EventNotifier *e)
     do {
         ret = write(e->wfd, &value, sizeof(value));
     } while (ret < 0 && errno == EINTR);
+
+#ifdef EMSCRIPTEN
+    {
+        int saved_errno = errno;
+
+        qemu_poll_wake();
+        errno = saved_errno;
+    }
+#endif
 
     /* EAGAIN is fine, a read must be pending.  */
     if (ret < 0 && errno != EAGAIN) {

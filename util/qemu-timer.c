@@ -42,6 +42,16 @@
 #include <sys/prctl.h>
 #endif
 
+#ifdef EMSCRIPTEN
+#include <emscripten/threading.h>
+
+/* Longest sleep of qemu_poll_ns, for fds that no EventNotifier signals. */
+#define QEMU_WASM_POLL_MAX_SLEEP_MS 10
+
+/* Incremented by every event_notifier_set; qemu_poll_ns sleeps on it. */
+static uint32_t poll_wake_seq;
+#endif
+
 /***********************************************************/
 /* timers */
 
@@ -334,6 +344,25 @@ int qemu_timeout_ns_to_ms(int64_t ns)
  */
 int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
 {
+#ifdef EMSCRIPTEN
+    /*
+     * Emscripten's poll() proxies to the page's main thread and ignores its
+     * timeout, so poll without waiting and sleep on a futex instead.  The
+     * sequence number is read before polling: a wake after that read makes
+     * the wait return at once.
+     */
+    uint32_t seen = qatomic_load_acquire(&poll_wake_seq);
+    int ret = g_poll(fds, nfds, 0);
+
+    if (ret != 0 || timeout == 0) {
+        return ret;
+    }
+    emscripten_futex_wait(&poll_wake_seq, seen,
+                          timeout < 0 ? QEMU_WASM_POLL_MAX_SLEEP_MS :
+                          MIN((double)timeout / 1e6,
+                              QEMU_WASM_POLL_MAX_SLEEP_MS));
+    return g_poll(fds, nfds, 0);
+#endif
 #ifdef CONFIG_PPOLL
     if (timeout < 0) {
         return ppoll((struct pollfd *)fds, nfds, NULL, NULL);
@@ -354,6 +383,14 @@ int qemu_poll_ns(GPollFD *fds, guint nfds, int64_t timeout)
     return g_poll(fds, nfds, qemu_timeout_ns_to_ms(timeout));
 #endif
 }
+
+#ifdef EMSCRIPTEN
+void qemu_poll_wake(void)
+{
+    qatomic_inc(&poll_wake_seq);
+    emscripten_futex_wake(&poll_wake_seq, INT_MAX);
+}
+#endif
 
 
 void timer_init_full(QEMUTimer *ts,
